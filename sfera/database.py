@@ -13,7 +13,9 @@ from config import DB_PATH, SMTP_FROM, SMTP_HOST, SMTP_PASS, SMTP_PORT, SMTP_USE
 
 PBKDF2_ITERATIONS = 600_000
 
-MAIL_PROVIDER = os.getenv("MAIL_PROVIDER", "auto").strip().lower()  # auto | brevo | resend | smtp
+MAIL_PROVIDER = os.getenv("MAIL_PROVIDER", "auto").strip().lower()  # auto | apps_script | brevo | resend | smtp
+APPS_SCRIPT_URL = os.getenv("APPS_SCRIPT_URL", "").strip()
+APPS_SCRIPT_TOKEN = os.getenv("APPS_SCRIPT_TOKEN", "").strip()
 BREVO_API_KEY = os.getenv("BREVO_API_KEY", "").strip()
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
 MAIL_FROM_NAME = os.getenv("MAIL_FROM_NAME", "SFERA").strip()
@@ -59,8 +61,48 @@ def smtp_configured() -> bool:
 
 
 def _sender_email() -> str:
-    sender = (SMTP_FROM or SMTP_USER or "").strip()
-    return sender
+    return (SMTP_FROM or SMTP_USER or "").strip()
+
+
+def _send_via_apps_script(to_email: str, subject: str, text: str) -> bool:
+    if not APPS_SCRIPT_URL:
+        return False
+
+    payload = {
+        "to": to_email,
+        "subject": subject,
+        "text": text,
+    }
+    if APPS_SCRIPT_TOKEN:
+        payload["token"] = APPS_SCRIPT_TOKEN
+
+    req = Request(
+        APPS_SCRIPT_URL,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    try:
+        with urlopen(req, timeout=20) as resp:
+            raw = resp.read().decode("utf-8", errors="replace").strip()
+            if not (200 <= resp.status < 300):
+                print(f"[MAIL] Apps Script HTTP {resp.status}: {raw}")
+                return False
+            try:
+                data = json.loads(raw) if raw else {}
+                if isinstance(data, dict) and data.get("ok") is False:
+                    print(f"[MAIL] Apps Script error: {data}")
+                    return False
+            except Exception:
+                pass
+            return True
+    except HTTPError as e:
+        body = e.read().decode("utf-8", errors="replace")
+        print(f"[MAIL] Apps Script HTTP {e.code}: {body}")
+        return False
+    except (URLError, Exception) as e:
+        print(f"[MAIL] Apps Script error: {e}")
+        return False
 
 
 def _send_via_brevo(to_email: str, subject: str, text: str) -> bool:
@@ -162,6 +204,8 @@ def send_verification_email(to_email: str, code: str) -> bool:
     subject = f"SFERA — код: {code}"
     text = f"Ваш код подтверждения SFERA 2.0: {code}\nДействует 15 минут."
 
+    if MAIL_PROVIDER == "apps_script":
+        return _send_via_apps_script(to_email, subject, text)
     if MAIL_PROVIDER == "brevo":
         return _send_via_brevo(to_email, subject, text)
     if MAIL_PROVIDER == "resend":
@@ -169,7 +213,8 @@ def send_verification_email(to_email: str, code: str) -> bool:
     if MAIL_PROVIDER == "smtp":
         return _send_via_smtp(to_email, subject, text)
 
-    # auto: сначала HTTPS API (обходит блокировку SMTP на Render), затем SMTP
+    if APPS_SCRIPT_URL:
+        return _send_via_apps_script(to_email, subject, text)
     if BREVO_API_KEY:
         return _send_via_brevo(to_email, subject, text)
     if RESEND_API_KEY:
